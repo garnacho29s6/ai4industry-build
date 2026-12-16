@@ -1,0 +1,140 @@
+
+    
+  
+name: Verify BTC6 submission - anonymous Compose pull
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_assets:
+        description: Also verify packaged assets offline (CPU only, no server startup)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pull-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_IMAGE: garnacho29s6/ai4industry@sha256:4fa19d22205372c265f5ed8db6abd6293ff7a7ec25049306c6b7f0979d78eb66
+      EXPECTED_ALIAS: my3mien-ai4i-9010
+      COMPOSE_URL: https://raw.githubusercontent.com/garnacho29s6/ai4industry/main/submission/docker-compose.yml
+    steps:
+      - name: Fetch the exact public submission file (no source checkout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            "$COMPOSE_URL" --output docker-compose.yml
+          test -s docker-compose.yml
+          sha256sum docker-compose.yml
+          cat docker-compose.yml
+          echo '### BTC6 public submission file: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare fresh anonymous Docker configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          config=$(mktemp -d "$RUNNER_TEMP/anonymous-docker.XXXXXX")
+          printf '{}\n' > "$config/config.json"
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          docker system prune -af
+          df -h
+
+      - name: Validate Compose - single service, pull-only, GPU and tunnel alias
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose version
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml config --format json > compose-resolved.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          c = json.loads(Path('compose-resolved.json').read_text())
+          assert set(c['services']) == {'ai4industry'}, 'Expected exactly one service'
+          s = c['services']['ai4industry']
+          assert 'build' not in s, 'Submission must not contain build'
+          assert not s.get('volumes'), 'Unexpected volume dependency'
+          assert s['image'] == os.environ['EXPECTED_IMAGE'], 'Wrong pinned digest'
+          assert s['platform'] == 'linux/amd64', 'Wrong platform'
+          assert set(s['networks']) == {'default', 'tunnel-net'}, 'Wrong service networks'
+          assert os.environ['EXPECTED_ALIAS'] in s['networks']['tunnel-net']['aliases'], 'Wrong tunnel alias'
+          net = c['networks']['tunnel-net']
+          assert net['external'] is True and net['name'] == 'tunnel-net', 'Expected BTC external network'
+          assert any(p['target'] == 8000 and str(p['published']) == '9010' and p.get('host_ip') == '0.0.0.0' for p in s['ports']), 'Wrong port mapping'
+          devices = s['deploy']['resources']['reservations']['devices']
+          assert len(devices) == 1 and devices[0]['driver'] == 'nvidia'
+          assert str(devices[0]['count']) == '1' and 'gpu' in devices[0]['capabilities']
+          env = s['environment']
+          for key in ['HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'HF_DATASETS_OFFLINE']:
+              assert str(env[key]) == '1', key
+          for key in ['AI4I_DEV34_MODE', 'AI4I_DEV40_MODE', 'AI4I_DEV51_COMPAT', 'AI4I_DEV52_MODE']:
+              assert env[key] == 'trial', key
+          for key in ['AI4I_DEV30_QA', 'AI4I_DEV34_QA', 'AI4I_DEV40_QA', 'AI4I_DEV51_QA', 'AI4I_DEV40_GC_QA', 'AI4I_DEV40_GC_FREEZE']:
+              assert env[key] == 'off', key
+          print('PASS: pinned image, one service, no build, tunnel-net, GPU, ports and environment')
+          PY
+          echo '### Compose structure: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Inspect public registry manifest without login
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker manifest inspect "$EXPECTED_IMAGE" > registry-manifest.json
+          test -s registry-manifest.json
+          echo '### Anonymous registry manifest: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pull image using the exact submission Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml pull
+          echo '### Anonymous docker compose pull: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify downloaded image digest and architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect "$EXPECTED_IMAGE" > image-inspect.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          i = json.loads(Path('image-inspect.json').read_text())[0]
+          assert i['Os'] == 'linux' and i['Architecture'] == 'amd64', 'Wrong local platform'
+          ref = os.environ['EXPECTED_IMAGE']
+          assert any(d.removeprefix('docker.io/') == ref for d in i.get('RepoDigests', [])), 'Pinned digest not found in local image'
+          print('PASS:', ref, i['Os'], i['Architecture'])
+          print('Image size (bytes):', i['Size'])
+          PY
+          echo '### Local digest and linux/amd64: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Optional offline packaged asset check (no GPU)
+        if: inputs.verify_assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint python "$EXPECTED_IMAGE" /app/runtime/verify_assets.py
+          echo '### Offline asset check: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload deployment verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc6-compose-pull-evidence
+          path: |
+            docker-compose.yml
+            compose-resolved.json
+            registry-manifest.json
+            image-inspect.json
+          if-no-files-found: ignore
+
+      - name: Scope of this verification
+        if: always()
+        run: |
+          printf '\nThis job does not start the GPU service. The external tunnel-net and Tailscale routing must be tested on the BTC host.\n' >> "$GITHUB_STEP_SUMMARY"
+
