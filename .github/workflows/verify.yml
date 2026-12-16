@@ -1,0 +1,99 @@
+
+    
+  
+name: Verify BTC6 submission - anonymous Compose pull
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: "Published image digest (sha256: followed by 64 hex characters)"
+        type: string
+        required: true
+      verify_assets:
+        description: Also verify packaged assets offline (CPU only, no server startup)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pull-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_IMAGE: garnacho29s6/ai4industry@${{ inputs.image_digest }}
+      EXPECTED_ALIAS: my3mien-ai4i-9010
+      COMPOSE_URL: https://raw.githubusercontent.com/garnacho29s6/ai4industry/main/submission/docker-compose.yml
+    steps:
+      - name: Fetch the exact public submission file (no source checkout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_IMAGE" =~ ^garnacho29s6/ai4industry@sha256:[0-9a-f]{64}$ ]]
+          curl --fail --silent --show-error --location --retry 3 \
+            "$COMPOSE_URL" --output docker-compose.yml
+          test -s docker-compose.yml
+          sha256sum docker-compose.yml
+          cat docker-compose.yml
+          echo '### BTC6 public submission file: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare fresh anonymous Docker configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          config=$(mktemp -d "$RUNNER_TEMP/anonymous-docker.XXXXXX")
+          printf '{}\n' > "$config/config.json"
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          docker system prune -af
+          df -h
+
+      - name: Validate Compose - single service, pull-only, GPU and tunnel alias
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose version
+          docker compose -f docker-compose.yml config --quiet
+          env -u GPU_ID docker compose -f docker-compose.yml config --format json > compose-resolved.json
+          GPU_ID=1 docker compose -f docker-compose.yml config --format json > compose-gpu-override.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          c = json.loads(Path('compose-resolved.json').read_text())
+          assert set(c['services']) == {'ai4industry'}, 'Expected exactly one service'
+          s = c['services']['ai4industry']
+          assert 'build' not in s, 'Submission must not contain build'
+          assert not s.get('volumes'), 'Unexpected volume dependency'
+          assert s['image'] == os.environ['EXPECTED_IMAGE'], 'Wrong pinned digest'
+          assert s['platform'] == 'linux/amd64', 'Wrong platform'
+          assert set(s['networks']) == {'default', 'tunnel-net'}, 'Wrong service networks'
+          assert os.environ['EXPECTED_ALIAS'] in s['networks']['tunnel-net']['aliases'], 'Wrong tunnel alias'
+          net = c['networks']['tunnel-net']
+          assert net['external'] is True and net['name'] == 'tunnel-net', 'Expected BTC external network'
+          assert any(p['target'] == 8000 and str(p['published']) == '9010' and p.get('host_ip') == '0.0.0.0' for p in s['ports']), 'Wrong port mapping'
+          devices = s['deploy']['resources']['reservations']['devices']
+          assert len(devices) == 1 and devices[0]['driver'] == 'nvidia'
+          assert 'count' not in devices[0] and devices[0]['device_ids'] == ['0'] and 'gpu' in devices[0]['capabilities'], 'Expected GPU 0 by default'
+          override = json.loads(Path('compose-gpu-override.json').read_text())
+          assert override['services']['ai4industry']['deploy']['resources']['reservations']['devices'][0]['device_ids'] == ['1'], 'GPU_ID override not working'
+          env = s['environment']
+          for key in ['HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'HF_DATASETS_OFFLINE']:
+              assert str(env[key]) == '1', key
+          for key in ['AI4I_DEV34_MODE', 'AI4I_DEV40_MODE', 'AI4I_DEV51_COMPAT', 'AI4I_DEV52_MODE']:
+              assert env[key] == 'trial', key
+          for key in ['AI4I_DEV30_QA', 'AI4I_DEV34_QA', 'AI4I_DEV40_QA', 'AI4I_DEV51_QA', 'AI4I_DEV40_GC_QA', 'AI4I_DEV40_GC_FREEZE']:
+              assert env[key] == 'off', key
+          print('PASS: pinned image, one service, no build, tunnel-net, GPU, ports and environment')
+          PY
+          echo '### Compose structure: PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Inspect public registry manifest without login
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker manifest inspect "$EXPECTED_IMAGE" > registry-manifest.json
+          test -s registry-manifest.json
+          echo '### Anonymous registry manifest: PASS' >> "$GITHUB_STEP_SUMMARY"
+
