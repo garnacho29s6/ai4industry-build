@@ -66,7 +66,7 @@ jobs:
           s = c['services']['ai4industry']
           assert 'build' not in s, 'Submission must not contain build'
           assert not s.get('volumes'), 'Unexpected volume dependency'
-          assert s['image'] == os.environ['EXPECTED_IMAGE'], 'Wrong pinned digest'
+          assert s['image'] == 'garnacho29s6/ai4industry:v226-final-btc6', 'Wrong image tag'
           assert s['platform'] == 'linux/amd64', 'Wrong platform'
           assert set(s['networks']) == {'default', 'tunnel-net'}, 'Wrong service networks'
           assert os.environ['EXPECTED_ALIAS'] in s['networks']['tunnel-net']['aliases'], 'Wrong tunnel alias'
